@@ -1,23 +1,20 @@
-# paper_search_mcp/server.py
 from typing import List, Dict, Optional
+import asyncio
 import httpx
 from mcp.server.fastmcp import FastMCP
-from .academic_platforms.arxiv import ArxivSearcher
-from .academic_platforms.pubmed import PubMedSearcher
-from .academic_platforms.biorxiv import BioRxivSearcher
-from .academic_platforms.medrxiv import MedRxivSearcher
-from .academic_platforms.google_scholar import GoogleScholarSearcher
-from .academic_platforms.iacr import IACRSearcher
-from .academic_platforms.semantic import SemanticSearcher
-from .academic_platforms.crossref import CrossRefSearcher
-
-# from .academic_platforms.hub import SciHubSearcher
-from .paper import Paper
+from paper_search_mcp.academic_platforms.arxiv import ArxivSearcher
+from paper_search_mcp.academic_platforms.pubmed import PubMedSearcher
+from paper_search_mcp.academic_platforms.biorxiv import BioRxivSearcher
+from paper_search_mcp.academic_platforms.medrxiv import MedRxivSearcher
+from paper_search_mcp.academic_platforms.google_scholar import GoogleScholarSearcher
+from paper_search_mcp.academic_platforms.iacr import IACRSearcher
+from paper_search_mcp.academic_platforms.semantic import SemanticSearcher
+from paper_search_mcp.academic_platforms.crossref import CrossRefSearcher
 
 # Initialize MCP server
 mcp = FastMCP("paper_search_server")
 
-# Instances of searchers
+# Create instances of each searcher
 arxiv_searcher = ArxivSearcher()
 pubmed_searcher = PubMedSearcher()
 biorxiv_searcher = BioRxivSearcher()
@@ -26,409 +23,134 @@ google_scholar_searcher = GoogleScholarSearcher()
 iacr_searcher = IACRSearcher()
 semantic_searcher = SemanticSearcher()
 crossref_searcher = CrossRefSearcher()
-# scihub_searcher = SciHubSearcher()
 
-
-# Asynchronous helper to adapt synchronous searchers
 async def async_search(searcher, query: str, max_results: int, **kwargs) -> List[Dict]:
+    """
+    Helper to call synchronous searcher.search in an asynchronous context.
+
+    This function wraps any synchronous searcher and returns a list of dictionaries.
+    """
     async with httpx.AsyncClient() as client:
-        # Assuming searchers use requests internally; we'll call synchronously for now
         if 'year' in kwargs:
             papers = searcher.search(query, year=kwargs['year'], max_results=max_results)
         else:
             papers = searcher.search(query, max_results=max_results)
+        # Each paper object should provide a to_dict() method
         return [paper.to_dict() for paper in papers]
 
-
-# Tool definitions
 @mcp.tool()
-async def search_arxiv(query: str, max_results: int = 10) -> List[Dict]:
-    """Search academic papers from arXiv.
-
-    Args:
-        query: Search query string (e.g., 'machine learning').
-        max_results: Maximum number of papers to return (default: 10).
-    Returns:
-        List of paper metadata in dictionary format.
+async def search(query: str, max_results: int = 10) -> List[Dict]:
     """
-    papers = await async_search(arxiv_searcher, query, max_results)
-    return papers if papers else []
+    Unified search tool for ChatGPT Deep Research.
 
-
-@mcp.tool()
-async def search_pubmed(query: str, max_results: int = 10) -> List[Dict]:
-    """Search academic papers from PubMed.
+    This tool performs a semantic search across all supported academic sources.
+    It accepts a natural‑language query and returns a list of results with
+    identifiers, titles, a short text snippet and URLs. The 'id' field
+    returned by this function can be passed to the fetch() tool to obtain full
+    details.
 
     Args:
-        query: Search query string (e.g., 'machine learning').
-        max_results: Maximum number of papers to return (default: 10).
+        query: Search query string.
+        max_results: Maximum number of results to return (default: 10).
+
     Returns:
-        List of paper metadata in dictionary format.
+        A list of dictionaries, each containing the keys:
+        - id: a unique identifier combining source and paper_id
+        - title: the paper's title
+        - text: an abstract snippet (first ~1000 characters)
+        - url: link to the paper
     """
-    papers = await async_search(pubmed_searcher, query, max_results)
-    return papers if papers else []
+    if not query or not query.strip():
+        return []
 
+    # List of (source_name, searcher) tuples
+    searchers = [
+        ("arxiv", arxiv_searcher),
+        ("pubmed", pubmed_searcher),
+        ("biorxiv", biorxiv_searcher),
+        ("medrxiv", medrxiv_searcher),
+        ("google_scholar", google_scholar_searcher),
+        ("iacr", iacr_searcher),
+        ("semantic", semantic_searcher),
+        ("crossref", crossref_searcher),
+    ]
+
+    # Determine how many results to pull from each searcher
+    per_searcher = max(1, max_results // len(searchers))
+    tasks = [async_search(searcher, query, per_searcher) for _, searcher in searchers]
+    results_lists = await asyncio.gather(*tasks)
+
+    aggregated: List[Dict[str, str]] = []
+    for (source, _), papers in zip(searchers, results_lists):
+        for paper in papers:
+            paper_id = paper.get('paper_id') or paper.get('title', '').replace(' ', '_')[:30]
+            aggregated.append({
+                "id": f"{source}:{paper_id}",
+                "title": paper.get("title", ""),
+                "text": (paper.get("abstract") or "")[:1000],
+                "url": paper.get("url", "")
+            })
+            if len(aggregated) >= max_results:
+                return aggregated
+    return aggregated
 
 @mcp.tool()
-async def search_biorxiv(query: str, max_results: int = 10) -> List[Dict]:
-    """Search academic papers from bioRxiv.
-
-    Args:
-        query: Search query string (e.g., 'machine learning').
-        max_results: Maximum number of papers to return (default: 10).
-    Returns:
-        List of paper metadata in dictionary format.
+async def fetch(id: str) -> Dict:
     """
-    papers = await async_search(biorxiv_searcher, query, max_results)
-    return papers if papers else []
+    Fetch full details of a paper identified by the search() tool.
 
-
-@mcp.tool()
-async def search_medrxiv(query: str, max_results: int = 10) -> List[Dict]:
-    """Search academic papers from medRxiv.
+    The identifier must be in the format 'source:paper_id', where 'source' is
+    one of the supported searchers and 'paper_id' is the platform‑specific ID.
 
     Args:
-        query: Search query string (e.g., 'machine learning').
-        max_results: Maximum number of papers to return (default: 10).
+        id: a unique identifier returned by the search() tool.
+
     Returns:
-        List of paper metadata in dictionary format.
+        A dictionary with full metadata about the paper, including title,
+        authors, abstract, DOI, publication date, URL and any extra fields.
+
+    Raises:
+        ValueError: if the identifier is malformed or the paper cannot be found.
     """
-    papers = await async_search(medrxiv_searcher, query, max_results)
-    return papers if papers else []
+    if not id or ":" not in id:
+        raise ValueError("Invalid id format; expected 'source:paper_id'")
+    source, paper_id = id.split(":", 1)
+    source_map = {
+        "arxiv": arxiv_searcher,
+        "pubmed": pubmed_searcher,
+        "biorxiv": biorxiv_searcher,
+        "medrxiv": medrxiv_searcher,
+        "google_scholar": google_scholar_searcher,
+        "iacr": iacr_searcher,
+        "semantic": semantic_searcher,
+        "crossref": crossref_searcher,
+    }
+    searcher = source_map.get(source)
+    if searcher is None:
+        raise ValueError(f"Unknown source '{source}'")
 
+    # Reuse the async_search helper to fetch a single paper by ID.
+    results = await async_search(searcher, paper_id, max_results=1)
+    if not results:
+        raise ValueError(f"Paper '{paper_id}' not found in source '{source}'")
+    paper = results[0]
 
-@mcp.tool()
-async def search_google_scholar(query: str, max_results: int = 10) -> List[Dict]:
-    """Search academic papers from Google Scholar.
-
-    Args:
-        query: Search query string (e.g., 'machine learning').
-        max_results: Maximum number of papers to return (default: 10).
-    Returns:
-        List of paper metadata in dictionary format.
-    """
-    papers = await async_search(google_scholar_searcher, query, max_results)
-    return papers if papers else []
-
-
-@mcp.tool()
-async def search_iacr(
-    query: str, max_results: int = 10, fetch_details: bool = True
-) -> List[Dict]:
-    """Search academic papers from IACR ePrint Archive.
-
-    Args:
-        query: Search query string (e.g., 'cryptography', 'secret sharing').
-        max_results: Maximum number of papers to return (default: 10).
-        fetch_details: Whether to fetch detailed information for each paper (default: True).
-    Returns:
-        List of paper metadata in dictionary format.
-    """
-    async with httpx.AsyncClient() as client:
-        papers = iacr_searcher.search(query, max_results, fetch_details)
-        return [paper.to_dict() for paper in papers] if papers else []
-
-
-@mcp.tool()
-async def download_arxiv(paper_id: str, save_path: str = "./downloads") -> str:
-    """Download PDF of an arXiv paper.
-
-    Args:
-        paper_id: arXiv paper ID (e.g., '2106.12345').
-        save_path: Directory to save the PDF (default: './downloads').
-    Returns:
-        Path to the downloaded PDF file.
-    """
-    async with httpx.AsyncClient() as client:
-        return arxiv_searcher.download_pdf(paper_id, save_path)
-
-
-@mcp.tool()
-async def download_pubmed(paper_id: str, save_path: str = "./downloads") -> str:
-    """Attempt to download PDF of a PubMed paper.
-
-    Args:
-        paper_id: PubMed ID (PMID).
-        save_path: Directory to save the PDF (default: './downloads').
-    Returns:
-        str: Message indicating that direct PDF download is not supported.
-    """
-    try:
-        return pubmed_searcher.download_pdf(paper_id, save_path)
-    except NotImplementedError as e:
-        return str(e)
-
-
-@mcp.tool()
-async def download_biorxiv(paper_id: str, save_path: str = "./downloads") -> str:
-    """Download PDF of a bioRxiv paper.
-
-    Args:
-        paper_id: bioRxiv DOI.
-        save_path: Directory to save the PDF (default: './downloads').
-    Returns:
-        Path to the downloaded PDF file.
-    """
-    return biorxiv_searcher.download_pdf(paper_id, save_path)
-
-
-@mcp.tool()
-async def download_medrxiv(paper_id: str, save_path: str = "./downloads") -> str:
-    """Download PDF of a medRxiv paper.
-
-    Args:
-        paper_id: medRxiv DOI.
-        save_path: Directory to save the PDF (default: './downloads').
-    Returns:
-        Path to the downloaded PDF file.
-    """
-    return medrxiv_searcher.download_pdf(paper_id, save_path)
-
-
-@mcp.tool()
-async def download_iacr(paper_id: str, save_path: str = "./downloads") -> str:
-    """Download PDF of an IACR ePrint paper.
-
-    Args:
-        paper_id: IACR paper ID (e.g., '2009/101').
-        save_path: Directory to save the PDF (default: './downloads').
-    Returns:
-        Path to the downloaded PDF file.
-    """
-    return iacr_searcher.download_pdf(paper_id, save_path)
-
-
-@mcp.tool()
-async def read_arxiv_paper(paper_id: str, save_path: str = "./downloads") -> str:
-    """Read and extract text content from an arXiv paper PDF.
-
-    Args:
-        paper_id: arXiv paper ID (e.g., '2106.12345').
-        save_path: Directory where the PDF is/will be saved (default: './downloads').
-    Returns:
-        str: The extracted text content of the paper.
-    """
-    try:
-        return arxiv_searcher.read_paper(paper_id, save_path)
-    except Exception as e:
-        print(f"Error reading paper {paper_id}: {e}")
-        return ""
-
-
-@mcp.tool()
-async def read_pubmed_paper(paper_id: str, save_path: str = "./downloads") -> str:
-    """Read and extract text content from a PubMed paper.
-
-    Args:
-        paper_id: PubMed ID (PMID).
-        save_path: Directory where the PDF would be saved (unused).
-    Returns:
-        str: Message indicating that direct paper reading is not supported.
-    """
-    return pubmed_searcher.read_paper(paper_id, save_path)
-
-
-@mcp.tool()
-async def read_biorxiv_paper(paper_id: str, save_path: str = "./downloads") -> str:
-    """Read and extract text content from a bioRxiv paper PDF.
-
-    Args:
-        paper_id: bioRxiv DOI.
-        save_path: Directory where the PDF is/will be saved (default: './downloads').
-    Returns:
-        str: The extracted text content of the paper.
-    """
-    try:
-        return biorxiv_searcher.read_paper(paper_id, save_path)
-    except Exception as e:
-        print(f"Error reading paper {paper_id}: {e}")
-        return ""
-
-
-@mcp.tool()
-async def read_medrxiv_paper(paper_id: str, save_path: str = "./downloads") -> str:
-    """Read and extract text content from a medRxiv paper PDF.
-
-    Args:
-        paper_id: medRxiv DOI.
-        save_path: Directory where the PDF is/will be saved (default: './downloads').
-    Returns:
-        str: The extracted text content of the paper.
-    """
-    try:
-        return medrxiv_searcher.read_paper(paper_id, save_path)
-    except Exception as e:
-        print(f"Error reading paper {paper_id}: {e}")
-        return ""
-
-
-@mcp.tool()
-async def read_iacr_paper(paper_id: str, save_path: str = "./downloads") -> str:
-    """Read and extract text content from an IACR ePrint paper PDF.
-
-    Args:
-        paper_id: IACR paper ID (e.g., '2009/101').
-        save_path: Directory where the PDF is/will be saved (default: './downloads').
-    Returns:
-        str: The extracted text content of the paper.
-    """
-    try:
-        return iacr_searcher.read_paper(paper_id, save_path)
-    except Exception as e:
-        print(f"Error reading paper {paper_id}: {e}")
-        return ""
-
-
-@mcp.tool()
-async def search_semantic(query: str, year: Optional[str] = None, max_results: int = 10) -> List[Dict]:
-    """Search academic papers from Semantic Scholar.
-
-    Args:
-        query: Search query string (e.g., 'machine learning').
-        year: Optional year filter (e.g., '2019', '2016-2020', '2010-', '-2015').
-        max_results: Maximum number of papers to return (default: 10).
-    Returns:
-        List of paper metadata in dictionary format.
-    """
-    kwargs = {}
-    if year is not None:
-        kwargs['year'] = year
-    papers = await async_search(semantic_searcher, query, max_results, **kwargs)
-    return papers if papers else []
-
-
-@mcp.tool()
-async def download_semantic(paper_id: str, save_path: str = "./downloads") -> str:
-    """Download PDF of a Semantic Scholar paper.    
-
-    Args:
-        paper_id: Semantic Scholar paper ID, Paper identifier in one of the following formats:
-            - Semantic Scholar ID (e.g., "649def34f8be52c8b66281af98ae884c09aef38b")
-            - DOI:<doi> (e.g., "DOI:10.18653/v1/N18-3011")
-            - ARXIV:<id> (e.g., "ARXIV:2106.15928")
-            - MAG:<id> (e.g., "MAG:112218234")
-            - ACL:<id> (e.g., "ACL:W12-3903")
-            - PMID:<id> (e.g., "PMID:19872477")
-            - PMCID:<id> (e.g., "PMCID:2323736")
-            - URL:<url> (e.g., "URL:https://arxiv.org/abs/2106.15928v1")
-        save_path: Directory to save the PDF (default: './downloads').
-    Returns:
-        Path to the downloaded PDF file.
-    """ 
-    return semantic_searcher.download_pdf(paper_id, save_path)
-
-
-@mcp.tool()
-async def read_semantic_paper(paper_id: str, save_path: str = "./downloads") -> str:
-    """Read and extract text content from a Semantic Scholar paper. 
-
-    Args:
-        paper_id: Semantic Scholar paper ID, Paper identifier in one of the following formats:
-            - Semantic Scholar ID (e.g., "649def34f8be52c8b66281af98ae884c09aef38b")
-            - DOI:<doi> (e.g., "DOI:10.18653/v1/N18-3011")
-            - ARXIV:<id> (e.g., "ARXIV:2106.15928")
-            - MAG:<id> (e.g., "MAG:112218234")
-            - ACL:<id> (e.g., "ACL:W12-3903")
-            - PMID:<id> (e.g., "PMID:19872477")
-            - PMCID:<id> (e.g., "PMCID:2323736")
-            - URL:<url> (e.g., "URL:https://arxiv.org/abs/2106.15928v1")
-        save_path: Directory where the PDF is/will be saved (default: './downloads').
-    Returns:
-        str: The extracted text content of the paper.
-    """
-    try:
-        return semantic_searcher.read_paper(paper_id, save_path)
-    except Exception as e:
-        print(f"Error reading paper {paper_id}: {e}")
-        return ""
-
-
-@mcp.tool()
-async def search_crossref(query: str, max_results: int = 10, **kwargs) -> List[Dict]:
-    """Search academic papers from CrossRef database.
-    
-    CrossRef is a scholarly infrastructure organization that provides 
-    persistent identifiers (DOIs) for scholarly content and metadata.
-    It's one of the largest citation databases covering millions of 
-    academic papers, journals, books, and other scholarly content.
-
-    Args:
-        query: Search query string (e.g., 'machine learning', 'climate change').
-        max_results: Maximum number of papers to return (default: 10, max: 1000).
-        **kwargs: Additional search parameters:
-            - filter: CrossRef filter string (e.g., 'has-full-text:true,from-pub-date:2020')
-            - sort: Sort field ('relevance', 'published', 'updated', 'deposited', etc.)
-            - order: Sort order ('asc' or 'desc')
-    Returns:
-        List of paper metadata in dictionary format.
-        
-    Examples:
-        # Basic search
-        search_crossref("deep learning", 20)
-        
-        # Search with filters
-        search_crossref("climate change", 10, filter="from-pub-date:2020,has-full-text:true")
-        
-        # Search sorted by publication date
-        search_crossref("neural networks", 15, sort="published", order="desc")
-    """
-    papers = await async_search(crossref_searcher, query, max_results, **kwargs)
-    return papers if papers else []
-
-
-@mcp.tool()
-async def get_crossref_paper_by_doi(doi: str) -> Dict:
-    """Get a specific paper from CrossRef by its DOI.
-
-    Args:
-        doi: Digital Object Identifier (e.g., '10.1038/nature12373').
-    Returns:
-        Paper metadata in dictionary format, or empty dict if not found.
-        
-    Example:
-        get_crossref_paper_by_doi("10.1038/nature12373")
-    """
-    async with httpx.AsyncClient() as client:
-        paper = crossref_searcher.get_paper_by_doi(doi)
-        return paper.to_dict() if paper else {}
-
-
-@mcp.tool()
-async def download_crossref(paper_id: str, save_path: str = "./downloads") -> str:
-    """Attempt to download PDF of a CrossRef paper.
-
-    Args:
-        paper_id: CrossRef DOI (e.g., '10.1038/nature12373').
-        save_path: Directory to save the PDF (default: './downloads').
-    Returns:
-        str: Message indicating that direct PDF download is not supported.
-        
-    Note:
-        CrossRef is a citation database and doesn't provide direct PDF downloads.
-        Use the DOI to access the paper through the publisher's website.
-    """
-    try:
-        return crossref_searcher.download_pdf(paper_id, save_path)
-    except NotImplementedError as e:
-        return str(e)
-
-
-@mcp.tool()
-async def read_crossref_paper(paper_id: str, save_path: str = "./downloads") -> str:
-    """Attempt to read and extract text content from a CrossRef paper.
-
-    Args:
-        paper_id: CrossRef DOI (e.g., '10.1038/nature12373').
-        save_path: Directory where the PDF is/will be saved (default: './downloads').
-    Returns:
-        str: Message indicating that direct paper reading is not supported.
-        
-    Note:
-        CrossRef is a citation database and doesn't provide direct paper content.
-        Use the DOI to access the paper through the publisher's website.
-    """
-    return crossref_searcher.read_paper(paper_id, save_path)
-
+    return {
+        "id": id,
+        "title": paper.get("title", ""),
+        "authors": paper.get("authors", ""),
+        "abstract": paper.get("abstract", ""),
+        "doi": paper.get("doi", ""),
+        "published_date": paper.get("published_date", ""),
+        "url": paper.get("url", ""),
+        "source": source,
+        # include any additional fields that may exist on the paper record
+        **{k: v for k, v in paper.items() if k not in {
+            "paper_id", "title", "authors", "abstract",
+            "doi", "published_date", "url"
+        }}
+    }
 
 if __name__ == "__main__":
+    # Start the MCP server using stdio transport (for local development).
     mcp.run(transport="stdio")
